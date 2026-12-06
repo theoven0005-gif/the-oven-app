@@ -44,6 +44,14 @@ class CartActivity : AppCompatActivity() {
 
         binding.btnPlaceOrder.setOnClickListener {
             if (CartManager.getItemsCount(this) > 0) {
+                // Orders sync to the restaurant under the signed-in account.
+                if (!FirebaseHelper.isSignedIn()) {
+                    Toast.makeText(this, "Please sign in to place an order", Toast.LENGTH_LONG).show()
+                    startActivity(Intent(this, LoginActivity::class.java).apply {
+                        putExtra("EXTRA_AFTER_LOGIN", "cart")
+                    })
+                    return@setOnClickListener
+                }
                 val subtotal = CartManager.getTotalPrice(this)
                 val deliveryFee = if (binding.btnDelivery.isChecked) 100 else 0
                 val total = subtotal + deliveryFee

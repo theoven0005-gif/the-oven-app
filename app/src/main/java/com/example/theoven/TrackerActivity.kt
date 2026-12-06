@@ -46,15 +46,29 @@ class TrackerActivity : AppCompatActivity() {
 
         binding.tvOrderNumber.text = "Order #${order.orderId}"
 
-        val (title, step) = when (order.status) {
-            PaymentStatus.PENDING_VERIFICATION -> "Verifying Your Payment" to 1
-            PaymentStatus.APPROVED -> "Preparing in The Oven" to 2
-            PaymentStatus.COD_CONFIRMED -> "Order Confirmed" to 1
-            PaymentStatus.REJECTED -> "Payment Rejected" to 0
+        // The admin workflow status drives the tracker; the payment state is
+        // only a fallback for a brand-new order that the admin has not
+        // touched yet (workflow "pending").
+        val (title, step) = when {
+            order.status == PaymentStatus.REJECTED -> "Payment Rejected" to 0
+            order.workflowStatus == "cancelled" -> "Order Cancelled" to 0
+            order.workflowStatus == "confirmed" -> "Order Confirmed" to 1
+            order.workflowStatus == "preparing" -> "Preparing in The Oven" to 2
+            order.workflowStatus == "ready" -> "Your Order is Ready" to 2
+            order.workflowStatus == "out_for_delivery" -> "Out for Delivery" to 3
+            order.workflowStatus == "delivered" -> "Delivered — Enjoy!" to 3
+            order.workflowStatus == "picked_up" -> "Picked Up" to 3
+            order.workflowStatus == "served" -> "Served — Enjoy!" to 3
+            order.workflowStatus == "completed" -> "Order Completed" to 3
+            order.workflowStatus == "pending" && order.status == PaymentStatus.COD_CONFIRMED -> "Order Confirmed" to 1
+            else -> "Verifying Your Payment" to 1
         }
         binding.tvStatusTitle.text = title
         binding.tvStatusTitle.setTextColor(
-            getColor(if (order.status == PaymentStatus.REJECTED) R.color.crimson_red else R.color.mint_teal)
+            getColor(
+                if (order.status == PaymentStatus.REJECTED || order.workflowStatus == "cancelled") R.color.crimson_red
+                else R.color.mint_teal
+            )
         )
         setStepState(step)
     }

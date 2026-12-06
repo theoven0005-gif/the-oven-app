@@ -5,6 +5,30 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
+    <!-- Android 11+ package visibility: without this, getLaunchIntentForPackage()
+         cannot see the bank apps and the payment screen can never open them
+         (it would always fall through to the Play Store). -->
+    <queries>
+        <package android:name="com.easypaisa.android" />
+        <package android:name="com.techlogix.mobilinkcustomer" />
+        <package android:name="com.nayapay.app" />
+        <package android:name="pk.sadapay.app" />
+        <package android:name="com.meezanbank.mb" />
+        <package android:name="com.hbl.mobilebanking" />
+        <package android:name="com.ubl.digital" />
+        <package android:name="com.mcb.mcbmobile" />
+        <package android:name="com.bankalfalah.albi" />
+        <package android:name="com.abl.myabl" />
+        <package android:name="com.askari.mobile" />
+        <package android:name="com.faysal.digi" />
+        <package android:name="com.bop.mobile" />
+        <package android:name="pk.com.nbp.digital" />
+        <package android:name="com.js.wallet" />
+        <package android:name="com.sc.scmobile.pk" />
+        <package android:name="com.netsol.alhabib" />
+        <package android:name="com.soneribank.digital" />
+    </queries>
+
     <application
         android:name=".TheOvenApp"
         android:allowBackup="true"

@@ -1,62 +1,95 @@
 package com.example.theoven
 
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
+import android.util.Base64
 import android.util.Log
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.ListenerRegistration
 import kotlinx.coroutines.tasks.await
+import java.io.ByteArrayOutputStream
 
 /**
  * Firestore-backed order store. [OrderManager] is kept as the local
  * cache/fallback so the app works fully offline.
  *
- * Firestore schema (matches the admin panel):
+ * Firestore schema (matches the admin panel — theoven-admin/src/lib/types.ts):
  *   orders/{orderId} = {
  *     customerId, customerName, phone,
  *     type: "delivery" | "pickup" | "dine-in",
- *     status: String (see [toFirestoreStatus]),
- *     paymentMethod: "online" | "cod" | "cash",
- *     paymentBank, paymentScreenshotUrl,
+ *     status: "pending" | "confirmed" | "preparing" | "ready" |
+ *             "out_for_delivery" | "delivered" | "picked_up" | "served" |
+ *             "completed" | "cancelled",          // workflow status, driven by the admin
+ *     paymentStatus: "unpaid" | "pending_verification" | "approved" |
+ *                    "rejected" | "cash_due" | "cash_collected",
+ *     paymentMethod: "online" | "cod",
+ *     paymentBank, paymentScreenshotUrl, paymentScreenshotBase64,
  *     address, tableNumber,
  *     items: [{ name, quantity, price, size }],
  *     subtotal, deliveryFee, total,
  *     createdAt, updatedAt
  *   }
  *
+ * Workflow status and payment status are SEPARATE fields. The admin drives
+ * `status` (pending -> confirmed -> preparing -> ...); the app only ever
+ * writes `status = "pending"` at creation and reports `paymentStatus`.
+ *
  * NOTE on Storage: this Firebase project is on the Spark plan, where Cloud
- * Storage requires Blaze. Screenshot uploads are therefore attempted inside
- * a try/catch — when Storage is unavailable the order is saved WITHOUT a
- * screenshot URL and the app keeps working. Nothing here ever throws.
+ * Storage requires Blaze, so screenshot uploads normally fail. The payment
+ * proof is therefore embedded in the order document itself as a downscaled
+ * base64 data URL (paymentScreenshotBase64) at creation time, so the admin
+ * always sees it. A Storage upload is still attempted afterwards; if it
+ * succeeds the document is updated with paymentScreenshotUrl.
+ *
+ * NOTE on rules: the published firestore.rules let customers CREATE their
+ * own orders but only ADMINS may update them, so the post-create
+ * screenshot-URL update below is best-effort and is rejected under the
+ * current rules — the order itself is never affected, and the base64 proof
+ * is already in the document. If the rules are ever relaxed to let a
+ * customer update their own order's screenshot fields, the URL update will
+ * start working with no app change.
  */
 object FirestoreOrderRepository {
 
     private const val TAG = "FirestoreOrders"
     private const val COLLECTION = "orders"
 
-    // ---------------- status / type mapping ----------------
+    // ---------------- status mapping ----------------
 
-    /** Local enum -> Firestore string. */
-    fun PaymentStatus.toFirestoreStatus(): String = when (this) {
+    /** Admin workflow statuses (the `status` field). */
+    val WORKFLOW_STATUSES = setOf(
+        "pending", "confirmed", "preparing", "ready", "out_for_delivery",
+        "delivered", "picked_up", "served", "completed", "cancelled"
+    )
+
+    /** Local payment enum -> Firestore paymentStatus string. */
+    fun PaymentStatus.toFirestorePaymentStatus(): String = when (this) {
         PaymentStatus.PENDING_VERIFICATION -> "pending_verification"
         PaymentStatus.APPROVED -> "approved"
         PaymentStatus.REJECTED -> "rejected"
-        PaymentStatus.COD_CONFIRMED -> "cod_confirmed"
+        PaymentStatus.COD_CONFIRMED -> "cash_due"
     }
 
     /**
-     * Firestore string -> local enum.
-     * The admin panel may use extra workflow statuses; they are folded into the
-     * closest local state so the UI never crashes on an unknown value.
+     * Firestore paymentStatus string -> local enum.
+     * ONLY payment values are mapped here. Workflow values such as
+     * "confirmed" must never be treated as a payment state — the workflow
+     * status lives in the separate `status` field.
      */
     fun String.toPaymentStatus(): PaymentStatus = when (lowercase()) {
-        "pending_verification", "pending" -> PaymentStatus.PENDING_VERIFICATION
-        "approved", "confirmed", "preparing", "ready", "out_for_delivery",
-        "delivered", "picked_up", "served", "completed" -> PaymentStatus.APPROVED
-        "rejected", "cancelled" -> PaymentStatus.REJECTED
-        "cod_confirmed", "cod", "cash_due", "cash_collected" -> PaymentStatus.COD_CONFIRMED
+        "pending_verification", "unpaid" -> PaymentStatus.PENDING_VERIFICATION
+        "approved" -> PaymentStatus.APPROVED
+        "rejected" -> PaymentStatus.REJECTED
+        "cash_due", "cash_collected", "cod_confirmed", "cod" -> PaymentStatus.COD_CONFIRMED
         else -> PaymentStatus.PENDING_VERIFICATION
     }
+
+    /** Normalises any string to a valid workflow status; unknown -> "pending". */
+    fun String.toWorkflowStatus(): String =
+        lowercase().takeIf { it in WORKFLOW_STATUSES } ?: "pending"
 
     private fun String.normalizeOrderType(): String = when {
         contains("pick", ignoreCase = true) -> "pickup"
@@ -72,34 +105,29 @@ object FirestoreOrderRepository {
     // ---------------- create ----------------
 
     /**
-     * Writes the order document to Firestore. The local [OrderModel.orderId] is
-     * used as the Firestore document ID so the app and the admin panel agree.
+     * Writes the order document to Firestore. The local [OrderModel.orderId]
+     * (a full UUID) is used as the Firestore document ID so the app and the
+     * admin panel agree.
      *
-     * Screenshot upload is best-effort: on the Spark plan Storage is
-     * unavailable, so any upload failure is swallowed and the order is saved
-     * without a paymentScreenshotUrl.
+     * The document is written FIRST, with status="pending" and the correct
+     * paymentStatus/paymentMethod. The payment proof is embedded in that same
+     * first write as a downscaled base64 data URL (paymentScreenshotBase64),
+     * so it is visible in the admin panel even though Storage is unavailable
+     * on the Spark plan and the rules do not let customers update orders.
+     * A Storage upload is then attempted; if it succeeds the document is
+     * updated with paymentScreenshotUrl (best-effort — rejected under the
+     * current rules, which is fine because the base64 proof is already there).
      *
      * Returns Result.success(documentId) or Result.failure(exception).
-     * Never throws.
+     * A screenshot failure never fails the order.
      */
-    suspend fun createOrder(order: OrderModel): Result<String> = runCatching {
+    suspend fun createOrder(context: Context, order: OrderModel): Result<String> = runCatching {
         val uid = requireNotNull(FirebaseHelper.currentUid) {
             "User must be signed in to place an order."
         }
 
-        // 1) Best-effort screenshot upload (gracefully skipped when Storage
-        //    is unavailable, e.g. Spark plan without Blaze).
-        val screenshotUrl: String? = try {
-            order.screenshotUri
-                ?.takeIf { it.isNotBlank() }
-                ?.let { uploadScreenshot(order.orderId, Uri.parse(it)) }
-        } catch (e: Exception) {
-            Log.w(TAG, "Screenshot upload skipped: ${e.message}")
-            null
-        }
-
-        // 2) Aggregate cart lines by (name + details); CartItem already carries
-        //    unitPrice + quantity after the app refactor.
+        // Aggregate cart lines by (name + details); CartItem already carries
+        // unitPrice + quantity after the app refactor.
         val itemsPayload = order.items
             .groupBy { it.name to it.details }
             .map { (key, lines) ->
@@ -113,18 +141,28 @@ object FirestoreOrderRepository {
             }
 
         val subtotal = (order.totalAmount - order.deliveryFee).coerceAtLeast(0)
+        val isDineIn = order.orderType.normalizeOrderType() == "dine-in"
 
+        // Payment proof, prepared locally BEFORE the write so it can ride
+        // along in the first (and only guaranteed) document write.
+        val screenshotBase64: String? = order.screenshotUri
+            ?.takeIf { it.isNotBlank() }
+            ?.let { screenshotToBase64(context, it) }
+
+        // 1) Write the order document FIRST.
         val payload = hashMapOf<String, Any?>(
             "customerId" to uid,
             "customerName" to order.customerName,
             "phone" to order.customerPhone,
             "type" to order.orderType.normalizeOrderType(),
-            "status" to order.status.toFirestoreStatus(),
+            "status" to "pending",
+            "paymentStatus" to order.status.toFirestorePaymentStatus(),
             "paymentMethod" to order.paymentMethod.toFirestoreMethod(),
             "paymentBank" to order.selectedBankName,
-            "paymentScreenshotUrl" to screenshotUrl,
-            "address" to order.deliveryAddress,
-            "tableNumber" to null,
+            "paymentScreenshotUrl" to null,
+            "paymentScreenshotBase64" to screenshotBase64,
+            "address" to if (isDineIn) "" else order.deliveryAddress,
+            "tableNumber" to if (isDineIn) order.deliveryAddress else null,
             "items" to itemsPayload,
             "subtotal" to subtotal,
             "deliveryFee" to order.deliveryFee,
@@ -138,19 +176,101 @@ object FirestoreOrderRepository {
             .set(payload)
             .await()
 
+        // 2) Best-effort Storage upload of the full screenshot. On the Spark
+        //    plan this normally fails; the base64 proof above already covers
+        //    the admin panel, so any failure here is harmless.
+        order.screenshotUri?.takeIf { it.isNotBlank() }?.let { uriString ->
+            try {
+                val url = uploadScreenshot(uid, order.orderId, Uri.parse(uriString))
+                // Best-effort: the published rules only let admins update
+                // orders, so this may be rejected — the base64 proof is
+                // already in the document, nothing is lost.
+                FirebaseHelper.firestore.collection(COLLECTION)
+                    .document(order.orderId)
+                    .update(
+                        mapOf(
+                            "paymentScreenshotUrl" to url,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                    .await()
+            } catch (e: Exception) {
+                Log.w(TAG, "Screenshot URL update skipped: ${e.message}")
+            }
+        }
+
         order.orderId
     }
 
     /**
-     * Uploads a payment screenshot to Firebase Storage.
-     * @throws Exception when Storage is unavailable (e.g. Spark plan) — callers
-     * must catch and continue without a screenshot URL.
+     * Uploads a payment screenshot to Firebase Storage at
+     * paymentProofs/{uid}/{orderId}.jpg (the path allowed by storage.rules).
+     * @throws Exception when Storage is unavailable (e.g. Spark plan).
      */
-    private suspend fun uploadScreenshot(orderId: String, localUri: Uri): String {
+    private suspend fun uploadScreenshot(uid: String, orderId: String, localUri: Uri): String {
         val ref = FirebaseHelper.storage.reference
-            .child("paymentScreenshots/$orderId.jpg")
+            .child("paymentProofs/$uid/$orderId.jpg")
         ref.putFile(localUri).await()
         return ref.downloadUrl.await().toString()
+    }
+
+    /**
+     * Downscales a screenshot to max 800px wide (JPEG quality 60) and returns
+     * it as a "data:image/jpeg;base64,..." string, small enough to live inside
+     * a Firestore document (well under the 1 MB limit). Returns null when the
+     * image cannot be read. Never throws.
+     */
+    private fun screenshotToBase64(context: Context, uriString: String): String? {
+        return try {
+            val uri = Uri.parse(uriString)
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            context.contentResolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, bounds)
+            }
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            var sample = 1
+            while (bounds.outWidth / sample > 800) sample *= 2
+            val decodeOptions = BitmapFactory.Options().apply { inSampleSize = sample }
+            val bitmap = context.contentResolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, decodeOptions)
+            } ?: return null
+            val scaled = if (bitmap.width > 800) {
+                val height = (bitmap.height * 800f / bitmap.width).toInt().coerceAtLeast(1)
+                Bitmap.createScaledBitmap(bitmap, 800, height, true)
+            } else {
+                bitmap
+            }
+            val out = ByteArrayOutputStream()
+            scaled.compress(Bitmap.CompressFormat.JPEG, 60, out)
+            if (scaled !== bitmap) bitmap.recycle()
+            scaled.recycle()
+            "data:image/jpeg;base64," + Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+        } catch (e: Exception) {
+            Log.w(TAG, "Screenshot downscale failed: ${e.message}")
+            null
+        }
+    }
+
+    // ---------------- pending-sync outbox ----------------
+
+    /**
+     * Retries every order that failed to sync earlier (see
+     * [OrderManager.enqueuePendingSync]). Returns how many synced.
+     * Never throws; a still-failing order stays queued for the next retry.
+     */
+    suspend fun retryPendingSync(context: Context): Int {
+        val pending = OrderManager.getPendingSyncOrders(context)
+        var synced = 0
+        for (order in pending) {
+            val result = createOrder(context, order)
+            if (result.isSuccess) {
+                OrderManager.removePendingSync(context, order.orderId)
+                synced++
+            } else {
+                Log.w(TAG, "Retry still failing for ${order.orderId}: ${result.exceptionOrNull()?.message}")
+            }
+        }
+        return synced
     }
 
     // ---------------- read (realtime) ----------------
@@ -217,9 +337,13 @@ object FirestoreOrderRepository {
             .await()
     }
 
-    /** Convenience wrapper for status changes (admin-side use). */
-    suspend fun updateOrderStatus(orderId: String, status: PaymentStatus): Result<Unit> =
-        updateOrder(orderId, mapOf("status" to status.toFirestoreStatus()))
+    /**
+     * Convenience wrapper for workflow status changes (admin-side use).
+     * `status` is the WORKFLOW status (pending/confirmed/preparing/...),
+     * never a payment state.
+     */
+    suspend fun updateOrderStatus(orderId: String, workflowStatus: String): Result<Unit> =
+        updateOrder(orderId, mapOf("status" to workflowStatus.toWorkflowStatus()))
 
     // ---------------- mapping ----------------
 
@@ -237,6 +361,11 @@ object FirestoreOrderRepository {
             "online" -> PaymentMethod.BANK_TRANSFER
             else -> PaymentMethod.CASH_ON_DELIVERY
         }
+        // Payment state comes from `paymentStatus`. Older documents only have
+        // the legacy `status` field, which then carried the payment value.
+        val paymentStatusRaw = getString("paymentStatus")
+            ?: getString("status")
+            ?: "pending_verification"
         return OrderModel(
             orderId = id,
             customerName = getString("customerName") ?: "",
@@ -253,7 +382,8 @@ object FirestoreOrderRepository {
             paymentMethod = paymentMethod,
             selectedBankName = getString("paymentBank"),
             screenshotUri = getString("paymentScreenshotUrl"),
-            status = (getString("status") ?: "pending_verification").toPaymentStatus(),
+            status = paymentStatusRaw.toPaymentStatus(),
+            workflowStatus = (getString("status") ?: "pending").toWorkflowStatus(),
             timestamp = getTimestamp("createdAt")?.toDate()?.time ?: System.currentTimeMillis()
         )
     }

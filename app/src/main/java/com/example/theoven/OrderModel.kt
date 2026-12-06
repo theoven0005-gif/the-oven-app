@@ -28,6 +28,13 @@ data class OrderModel(
     val selectedBankName: String? = null,
     val screenshotUri: String? = null,
     var status: PaymentStatus = PaymentStatus.PENDING_VERIFICATION,
+    /**
+     * Admin workflow status from the Firestore `status` field
+     * (pending/confirmed/preparing/ready/out_for_delivery/delivered/
+     * picked_up/served/completed/cancelled). Kept separate from [status],
+     * which is the PAYMENT state — the two must never be confused.
+     */
+    var workflowStatus: String = "pending",
     val timestamp: Long = System.currentTimeMillis()
 ) {
     fun toJson(): JSONObject {
@@ -46,6 +53,7 @@ data class OrderModel(
             .put("selectedBankName", selectedBankName ?: JSONObject.NULL)
             .put("screenshotUri", screenshotUri ?: JSONObject.NULL)
             .put("status", status.name)
+            .put("workflowStatus", workflowStatus)
             .put("timestamp", timestamp)
     }
 
@@ -75,6 +83,7 @@ data class OrderModel(
                 status = runCatching {
                     PaymentStatus.valueOf(o.optString("status", "PENDING_VERIFICATION"))
                 }.getOrDefault(PaymentStatus.PENDING_VERIFICATION),
+                workflowStatus = o.optString("workflowStatus", "pending"),
                 timestamp = o.optLong("timestamp", System.currentTimeMillis())
             )
         }

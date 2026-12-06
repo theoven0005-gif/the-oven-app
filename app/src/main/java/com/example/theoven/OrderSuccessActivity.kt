@@ -16,6 +16,7 @@ class OrderSuccessActivity : AppCompatActivity() {
 
         val orderId = intent.getStringExtra("EXTRA_ORDER_ID") ?: ""
         val isCOD = intent.getBooleanExtra("EXTRA_IS_COD", false)
+        val notSynced = intent.getBooleanExtra("EXTRA_NOT_SYNCED", false)
 
         if (orderId.isNotEmpty()) {
             binding.tvOrderId.text = "Order #$orderId"
@@ -25,6 +26,11 @@ class OrderSuccessActivity : AppCompatActivity() {
             binding.tvPaymentStatusNote.text = "Order confirmed with Cash on Delivery! Please keep exact change ready."
         } else {
             binding.tvPaymentStatusNote.text = "Your payment proof has been submitted to The Oven. You will receive notification updates."
+        }
+
+        if (notSynced) {
+            binding.tvPaymentStatusNote.text =
+                "${binding.tvPaymentStatusNote.text}\n\nNot synced yet — it will be sent to the restaurant automatically when you're back online."
         }
 
         binding.btnTrackOrder.setOnClickListener {

@@ -67,11 +67,68 @@ object OrderManager {
         return orders.filter { it.status == PaymentStatus.PENDING_VERIFICATION }
     }
 
-    fun updateOrderStatus(context: Context, orderId: String, newStatus: PaymentStatus): OrderModel? {
+    fun updateOrderStatus(
+        context: Context,
+        orderId: String,
+        newStatus: PaymentStatus,
+        newWorkflowStatus: String? = null
+    ): OrderModel? {
         ensureLoaded(context)
         val order = orders.find { it.orderId == orderId }
         order?.status = newStatus
+        if (newWorkflowStatus != null) order?.workflowStatus = newWorkflowStatus
         persist(context)
         return order
+    }
+
+    // ---------------- pending-sync outbox ----------------
+    // Orders whose Firestore write failed are kept here (full order JSON) and
+    // retried on next app start and after login, so a failed write never
+    // silently becomes local-only forever. See
+    // FirestoreOrderRepository.retryPendingSync.
+    private const val PREFS_OUTBOX = "order_outbox_prefs"
+    private const val KEY_PENDING_SYNC = "pending_sync_json"
+
+    fun enqueuePendingSync(context: Context, order: OrderModel) {
+        try {
+            val pending = getPendingSyncOrders(context).toMutableList()
+            pending.removeAll { it.orderId == order.orderId }
+            pending.add(0, order)
+            persistOutbox(context, pending)
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+    }
+
+    fun getPendingSyncOrders(context: Context): List<OrderModel> {
+        return try {
+            val json = context.getSharedPreferences(PREFS_OUTBOX, Context.MODE_PRIVATE)
+                .getString(KEY_PENDING_SYNC, null) ?: return emptyList()
+            val arr = JSONArray(json)
+            List(arr.length()) { OrderModel.fromJson(arr.getJSONObject(it)) }
+        } catch (e: Exception) {
+            e.printStackTrace()
+            emptyList()
+        }
+    }
+
+    fun removePendingSync(context: Context, orderId: String) {
+        try {
+            val pending = getPendingSyncOrders(context).filter { it.orderId != orderId }
+            persistOutbox(context, pending)
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+    }
+
+    fun getPendingSyncCount(context: Context): Int = getPendingSyncOrders(context).size
+
+    private fun persistOutbox(context: Context, orders: List<OrderModel>) {
+        val arr = JSONArray()
+        orders.forEach { arr.put(it.toJson()) }
+        context.getSharedPreferences(PREFS_OUTBOX, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_PENDING_SYNC, arr.toString())
+            .apply()
     }
 }

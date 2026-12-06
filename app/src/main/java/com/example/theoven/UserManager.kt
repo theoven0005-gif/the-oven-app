@@ -38,6 +38,10 @@ object UserManager {
 
     fun logout(context: Context) {
         getPrefs(context).edit().clear().apply()
+        // Also end the Firebase session. Without this, the next app start
+        // still counts as signed in and orders keep syncing under the
+        // previous account.
+        FirebaseHelper.signOut()
     }
 
     fun getName(context: Context): String = getPrefs(context).getString(KEY_NAME, "Valued Customer") ?: "Valued Customer"

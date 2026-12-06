@@ -34,11 +34,19 @@ class OrderHistoryAdapter(
             "${order.items.sumOf { it.quantity }} item(s) - ${order.items.take(2).joinToString(", ") { it.name }}"
         holder.binding.tvOrderType.text = order.orderType
         holder.binding.tvOrderTotal.text = "Rs. ${order.totalAmount}"
-        holder.binding.tvOrderStatus.text = when (order.status) {
-            PaymentStatus.PENDING_VERIFICATION -> "Verifying Payment"
-            PaymentStatus.APPROVED -> "Preparing"
-            PaymentStatus.REJECTED -> "Payment Rejected"
-            PaymentStatus.COD_CONFIRMED -> "Confirmed (COD)"
+        holder.binding.tvOrderStatus.text = when {
+            order.status == PaymentStatus.REJECTED -> "Payment Rejected"
+            order.workflowStatus == "cancelled" -> "Cancelled"
+            order.workflowStatus == "confirmed" -> "Confirmed"
+            order.workflowStatus == "preparing" -> "Preparing"
+            order.workflowStatus == "ready" -> "Ready"
+            order.workflowStatus == "out_for_delivery" -> "Out for Delivery"
+            order.workflowStatus == "delivered" -> "Delivered"
+            order.workflowStatus == "picked_up" -> "Picked Up"
+            order.workflowStatus == "served" -> "Served"
+            order.workflowStatus == "completed" -> "Completed"
+            order.workflowStatus == "pending" && order.status == PaymentStatus.COD_CONFIRMED -> "Confirmed (COD)"
+            else -> "Verifying Payment"
         }
         holder.binding.root.setOnClickListener { onOrderClick(order) }
     }

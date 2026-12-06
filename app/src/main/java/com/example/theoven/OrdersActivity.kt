@@ -5,8 +5,10 @@ import android.os.Bundle
 import android.view.View
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.lifecycleScope
 import com.example.theoven.databinding.ActivityOrdersBinding
 import com.google.firebase.firestore.ListenerRegistration
+import kotlinx.coroutines.launch
 
 class OrdersActivity : AppCompatActivity() {
 
@@ -34,6 +36,24 @@ class OrdersActivity : AppCompatActivity() {
             startActivity(intent)
         }
 
+        // Tap the banner to retry syncing unsynced orders right now.
+        binding.tvSyncBanner.setOnClickListener {
+            lifecycleScope.launch {
+                try {
+                    val synced = FirestoreOrderRepository.retryPendingSync(this@OrdersActivity)
+                    Toast.makeText(
+                        this@OrdersActivity,
+                        if (synced > 0) "$synced order(s) synced to the restaurant"
+                        else "Still couldn't reach the server — will keep retrying",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                } catch (e: Exception) {
+                    Toast.makeText(this@OrdersActivity, "Retry failed: ${e.message}", Toast.LENGTH_SHORT).show()
+                }
+                refreshOrders()
+            }
+        }
+
         startRealtimeOrders()
     }
 
@@ -54,8 +74,11 @@ class OrdersActivity : AppCompatActivity() {
                             OrderManager.addOrder(this, remote)
                             changed = true
                         } else {
-                            // Refresh status of orders we already know about.
-                            val updated = OrderManager.updateOrderStatus(this, remote.orderId, remote.status)
+                            // Refresh both the payment status and the admin
+                            // workflow status of orders we already know about.
+                            val updated = OrderManager.updateOrderStatus(
+                                this, remote.orderId, remote.status, remote.workflowStatus
+                            )
                             if (updated != null) changed = true
                         }
                     }
@@ -89,5 +112,15 @@ class OrdersActivity : AppCompatActivity() {
         val empty = orders.isEmpty()
         binding.layoutEmpty.visibility = if (empty) View.VISIBLE else View.GONE
         binding.rvOrders.visibility = if (empty) View.GONE else View.VISIBLE
+        // Pending-sync state: orders that reached this device but not the
+        // server yet. Shown plainly instead of pretending they synced.
+        val pendingCount = OrderManager.getPendingSyncCount(this)
+        if (pendingCount > 0) {
+            binding.tvSyncBanner.visibility = View.VISIBLE
+            binding.tvSyncBanner.text =
+                "$pendingCount order(s) not synced yet — tap to retry now."
+        } else {
+            binding.tvSyncBanner.visibility = View.GONE
+        }
     }
 }
